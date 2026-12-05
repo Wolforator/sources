@@ -2,8 +2,8 @@
 	"info": {
 		"id": "ru.senkuro",
 		"name": "Senkuro",
-		"version": 1,
-		"url": "https://senkuro.me",
+		"version": 2,
+		"url": "https://senkuro.com",
 		"contentRating": 2,
 		"languages": ["ru"],
 		"minAppVersion": "0.8.4"

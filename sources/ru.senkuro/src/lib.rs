@@ -21,8 +21,15 @@ use crate::models::{
 	ChapterConnection, ChaptersData, HomeMangasData, MangaData, MangaInfo, ReaderData, SearchData,
 };
 
-const BASE_URL: &str = "https://senkuro.me";
-const API_URL: &str = "https://api.senkuro.me/graphql";
+const BASE_URL: &str = "https://senkuro.com";
+const API_URL: &str = "https://api.senkuro.com/graphql";
+/// Hosts accepted for deep links: the current domain and the legacy `.me` one.
+const DEEP_LINK_HOSTS: [&str; 4] = [
+	"https://senkuro.com",
+	"https://www.senkuro.com",
+	"https://senkuro.me",
+	"https://www.senkuro.me",
+];
 const AUTH_KEY: &str = "senkuro_login";
 const USER_AGENT: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1";
 
@@ -309,8 +316,9 @@ impl Home for Senkuro {
 
 impl DeepLinkHandler for Senkuro {
 	fn handle_deep_link(&self, url: String) -> Result<Option<DeepLinkResult>> {
-		let Some(path) = url
-			.strip_prefix(BASE_URL)
+		let Some(path) = DEEP_LINK_HOSTS
+			.iter()
+			.find_map(|host| url.strip_prefix(host))
 			.map(|path| path.trim_start_matches('/'))
 		else {
 			return Ok(None);
@@ -401,6 +409,27 @@ mod tests {
 
 		let parsed: GraphqlResponse<MangaData> = serde_json::from_str(payload).unwrap();
 		assert_eq!(parsed.data.unwrap().manga.branches[0].id, "branch-1");
+	}
+
+	#[aidoku_test]
+	fn deep_link_accepts_both_domains() {
+		let source = Senkuro::new();
+		for url in [
+			"https://senkuro.com/manga/demo",
+			"https://senkuro.me/manga/demo/chapters",
+			"https://www.senkuro.com/manga/demo",
+		] {
+			assert_eq!(
+				source.handle_deep_link(url.into()).unwrap(),
+				Some(DeepLinkResult::Manga { key: "demo".into() })
+			);
+		}
+		assert_eq!(
+			source
+				.handle_deep_link("https://example.com/manga/demo".into())
+				.unwrap(),
+			None
+		);
 	}
 }
 

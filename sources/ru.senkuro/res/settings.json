@@ -10,7 +10,7 @@
 				"method": "web",
 				"title": "Войти в Senkuro через сайт",
 				"logoutTitle": "Сбросить вход Senkuro",
-				"url": "https://senkuro.me/",
+				"url": "https://senkuro.com/",
 				"refreshes": ["content"]
 			}
 		]

@@ -1,6 +1,6 @@
 # Senkuro
 
-Aidoku source for [senkuro.me](https://senkuro.me).
+Aidoku source for [senkuro.com](https://senkuro.com).
 
 ## Authentication
 
@@ -18,7 +18,7 @@ instead.
 ## API
 
 The source uses the public GraphQL endpoint at
-`https://api.senkuro.me/graphql` for search, manga details, chapters, and
+`https://api.senkuro.com/graphql` for search, manga details, chapters, and
 reader pages. Requests include the Senkuro origin and referer headers. If the
 API returns an HTTP error, check the network route and VPN exit region first;
 access may depend on the connection's region.
