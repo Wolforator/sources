@@ -8,6 +8,8 @@ on:
       - "templates/**"
       - ".github/actions/install-aidoku-cli/**"
       - ".github/workflows/build.yaml"
+  # started by sync-upstream.yaml after a merge (its pushes don't trigger `push`)
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}

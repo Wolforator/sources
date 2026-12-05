@@ -1,0 +1,172 @@
+name: Sync with upstream
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+  actions: write
+
+env:
+  UPSTREAM_REPO: aidoku-community/sources
+  UPSTREAM_BRANCH: main
+  # sources maintained in this fork: a conflict here must be resolved by hand
+  OWN_PATHS: "sources/ru.senkuro sources/ru.comx"
+  ISSUE_LABEL: upstream-sync
+
+jobs:
+  sync:
+    if: github.repository != 'aidoku-community/sources'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+          # A token with the `workflow` scope is needed when upstream changes
+          # files in .github/workflows; GITHUB_TOKEN may not push those.
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Merge upstream
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream "https://github.com/$UPSTREAM_REPO.git"
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
+
+          upstream_sha="$(git rev-parse "upstream/$UPSTREAM_BRANCH")"
+          echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+
+          if git merge-base --is-ancestor "$upstream_sha" HEAD; then
+            echo "Already up to date with $UPSTREAM_REPO@${upstream_sha:0:7}"
+            echo "result=up-to-date" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if git merge --no-ff --no-edit \
+            -m "chore: merge upstream $UPSTREAM_REPO@${upstream_sha:0:7}" \
+            "upstream/$UPSTREAM_BRANCH"; then
+            echo "result=merged" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          conflicts="$(git diff --name-only --diff-filter=U)"
+          git merge --abort
+
+          own=""
+          for path in $OWN_PATHS; do
+            matched="$(grep -E "^$path/" <<< "$conflicts" || true)"
+            if [[ -n "$matched" ]]; then
+              own+="$matched"$'\n'
+            fi
+          done
+
+          {
+            echo "conflicts<<EOF"
+            echo "$conflicts"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          if [[ -n "$own" ]]; then
+            echo "result=conflict-own" >> "$GITHUB_OUTPUT"
+          else
+            echo "result=conflict" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Push merge
+        id: push
+        if: steps.merge.outputs.result == 'merged'
+        run: |
+          set -euo pipefail
+          if git push origin HEAD:main; then
+            echo "result=pushed" >> "$GITHUB_OUTPUT"
+          else
+            echo "result=failed" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+      - name: Build source list
+        if: steps.push.outputs.result == 'pushed'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # pushes made with GITHUB_TOKEN don't trigger other workflows
+        run: gh workflow run build.yaml --repo "$GITHUB_REPOSITORY" --ref main
+
+      - name: Open issue
+        if: >-
+          always() && (
+            startsWith(steps.merge.outputs.result, 'conflict') ||
+            steps.push.outputs.result == 'failed'
+          )
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ steps.merge.outputs.result }}
+          PUSH_RESULT: ${{ steps.push.outputs.result }}
+          CONFLICTS: ${{ steps.merge.outputs.conflicts }}
+          UPSTREAM_SHA: ${{ steps.merge.outputs.upstream_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          short="${UPSTREAM_SHA:0:7}"
+
+          if [[ "$PUSH_RESULT" == "failed" ]]; then
+            title="Синхронизация с upstream: не удалось запушить merge ($short)"
+            reason="Merge прошёл без конфликтов, но push в main отклонён. Обычно это значит, что upstream изменил файлы в \`.github/workflows\`, а \`GITHUB_TOKEN\` не может их пушить. Добавьте секрет \`SYNC_TOKEN\` (fine-grained PAT с правами Contents и Workflows на этот репозиторий) или выполните merge вручную."
+          elif [[ "$RESULT" == "conflict-own" ]]; then
+            title="Синхронизация с upstream: конфликт в собственных источниках ($short)"
+            reason="Upstream изменил файлы, которые правятся в этом форке (\`$OWN_PATHS\`). Автоматический merge отменён."
+          else
+            title="Синхронизация с upstream: конфликт merge ($short)"
+            reason="Автоматический merge отменён из-за конфликтов."
+          fi
+
+          body="$(cat <<EOF
+          $reason
+
+          Upstream: https://github.com/$UPSTREAM_REPO/commit/$UPSTREAM_SHA
+          Запуск: $RUN_URL
+
+          Конфликтующие файлы:
+          \`\`\`
+          ${CONFLICTS:-—}
+          \`\`\`
+
+          Решить вручную:
+          \`\`\`sh
+          git fetch https://github.com/$UPSTREAM_REPO.git $UPSTREAM_BRANCH
+          git merge --no-ff FETCH_HEAD
+          # исправить конфликты, затем
+          git commit && git push origin main
+          \`\`\`
+          После пуша сборка source list запустится сама, если изменения затронули sources/.
+          EOF
+          )"
+
+          gh label create "$ISSUE_LABEL" --repo "$GITHUB_REPOSITORY" \
+            --color FBCA04 --description "Upstream sync problems" --force >/dev/null
+
+          # one open issue per upstream commit: comment instead of duplicating
+          existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --label "$ISSUE_LABEL" \
+            --state open --search "$short in:title" --json number --jq '.[0].number // empty')"
+          if [[ -n "$existing" ]]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" \
+              --body "Конфликт всё ещё есть: $RUN_URL"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --label "$ISSUE_LABEL" \
+              --title "$title" --body "$body"
+          fi
+
+      - name: Fail on conflict
+        if: startsWith(steps.merge.outputs.result, 'conflict')
+        run: exit 1
