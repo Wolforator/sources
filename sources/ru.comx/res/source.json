@@ -1,0 +1,29 @@
+{
+	"info": {
+		"id": "ru.comx",
+		"name": "Com-X",
+		"version": 1,
+		"url": "https://com-x.life",
+		"urls": ["https://com-x.life", "https://ru.com-x.life"],
+		"contentRating": 0,
+		"languages": ["ru"],
+		"minAppVersion": "0.8.3"
+	},
+	"listings": [
+		{
+			"id": "popular",
+			"name": "Популярное"
+		},
+		{
+			"id": "updated",
+			"name": "Обновления"
+		},
+		{
+			"id": "new",
+			"name": "Новое"
+		}
+	],
+	"config": {
+		"hidesFiltersWhileSearching": true
+	}
+}
