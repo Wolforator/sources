@@ -92,16 +92,31 @@ fn fetch_once(request: Request) -> Result<Fetched> {
 	let status = response.status_code();
 	println!("[comx] <- {url}: HTTP {status}");
 	let body = response.get_string()?;
-	// The guard shows up as a redirect to `/_c`, the challenge page itself
-	// (served with 404) or, without a browser-like client, a bare 3xx/4xx.
-	if is_guard(&response) || body.contains("/_c?t=") || body.contains("pow_nonce") {
+	// The guard redirects GET requests to `/_c?t=…`, which serves the check
+	// page (`pow_nonce`) with 404. Without a browser-like client it may also be
+	// a bare 3xx/4xx.
+	let markers = [
+		("final URL /_c", is_guard(&response)),
+		("pow_nonce", body.contains("pow_nonce")),
+		("/_c?t= link", body.contains("/_c?t=")),
+	];
+	let found: Vec<&str> = markers.iter().filter(|m| m.1).map(|m| m.0).collect();
+	if !found.is_empty() {
+		println!("[comx]    check page: {}", found.join(", "));
 		return Ok(Fetched::Guard);
 	}
 	if (300..500).contains(&status) {
 		// a real DLE page: "публикаций не найдено, либо у Вас нет доступа"
 		if body.contains("dle-content") || body.contains("message-info") {
+			println!("[comx]    site page with HTTP {status}: not found / no access");
 			bail!("{NOT_FOUND}");
 		}
+		let start: String = body.chars().take(120).collect();
+		println!(
+			"[comx]    unrecognized HTTP {status} ({} bytes, final URL {}): {start:?}",
+			body.len(),
+			response.get_url().unwrap_or_default()
+		);
 		return Ok(Fetched::Guard);
 	}
 	if status >= 500 {
@@ -380,7 +395,7 @@ pub fn parse_details(html: &Document, manga: &mut Manga) {
 }
 
 /// Text that follows `window.<name> = ` in an inline script.
-fn script_json(html: &Document, marker: &str) -> Option<String> {
+pub fn script_json(html: &Document, marker: &str) -> Option<String> {
 	html.select("script")?
 		.filter_map(|script| script.data().or_else(|| script.html()))
 		.find_map(|data| {

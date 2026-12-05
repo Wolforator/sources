@@ -20,7 +20,7 @@ use aidoku::{
 
 use crate::helpers::{
 	fetch_page_urls, get_html, parse_chapters, parse_details, parse_manga_list, post_sorted,
-	rss_manga, script_data, site_request, to_key,
+	rss_manga, script_json, site_request, to_key,
 };
 use crate::models::{XFilter, XFilterGroup};
 
@@ -42,8 +42,10 @@ const SORT_IDS: [&str; 6] = [
 const MIN_YEAR: i32 = 1980;
 
 struct ComX {
-	/// Background WebView for the site's browser check, reused between calls.
+	/// Browser check for requests the user is waiting on.
 	guard: guard::Guard,
+	/// `window.__XFILTER__` from the last catalog page, for the filter lists.
+	xfilter: core::cell::RefCell<Option<String>>,
 	/// Whether the first image request was already logged.
 	logged_image: core::cell::Cell<bool>,
 }
@@ -56,7 +58,39 @@ impl ComX {
 		} else {
 			format!("{BASE_URL}/comix-read/")
 		};
-		parse_manga_list(&post_sorted(&self.guard, &url, sort, "desc", "cat_1")?)
+		let html = post_sorted(&self.guard, &url, sort, "desc", "cat_1")?;
+		self.remember_xfilter(&html);
+		parse_manga_list(&html)
+	}
+
+	/// Keeps the filter lists of a catalog page, so that loading the filters
+	/// after Home doesn't need another request.
+	fn remember_xfilter(&self, html: &aidoku::imports::html::Document) {
+		if let Some(json) = script_json(html, "window.__XFILTER__") {
+			*self.xfilter.borrow_mut() = Some(json);
+		}
+	}
+
+	/// Filter lists: from the last catalog page, otherwise from a catalog POST
+	/// (the same request Home makes). Never starts a WebView pass.
+	fn xfilter(&self) -> Option<XFilter> {
+		let cached = self.xfilter.borrow().clone();
+		let json = match cached {
+			Some(json) => {
+				println!("[comx] filters: using lists from the last catalog page");
+				json
+			}
+			None => {
+				println!("[comx] filters: no catalog page yet, loading one");
+				let url = format!("{BASE_URL}/comix-read/");
+				let html =
+					post_sorted(&guard::Guard::PASSIVE, &url, "rating", "desc", "cat_1").ok()?;
+				let json = script_json(&html, "window.__XFILTER__")?;
+				*self.xfilter.borrow_mut() = Some(json.clone());
+				json
+			}
+		};
+		serde_json::from_str(&json).ok()
 	}
 
 	/// "Новое" with the RSS feed as a fallback when the site check has not been passed.
@@ -99,7 +133,8 @@ impl Source for ComX {
 	fn new() -> Self {
 		set_rate_limit(3, 1, TimeUnit::Seconds);
 		Self {
-			guard: guard::Guard::default(),
+			guard: guard::Guard::ACTIVE,
+			xfilter: core::cell::RefCell::new(None),
 			logged_image: core::cell::Cell::new(false),
 		}
 	}
@@ -321,10 +356,7 @@ impl DynamicFilters for ComX {
 		];
 
 		// genre/type lists live in the catalog page, which needs the site check
-		if let Some(data) = get_html(&self.guard, &format!("{BASE_URL}/comix-read/"))
-			.ok()
-			.and_then(|html| script_data::<XFilter>(&html, "window.__XFILTER__"))
-		{
+		if let Some(data) = self.xfilter() {
 			let items = data.filter_items;
 			if let Some(g) = items.g {
 				filters.push(multi_select("g", "Жанры", g, true));
