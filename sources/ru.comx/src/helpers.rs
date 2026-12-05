@@ -10,7 +10,7 @@ use aidoku::{
 };
 
 use crate::models::{ChapterList, PageList};
-use crate::{BASE_URL, IMAGE_HOST_KEY, LOGIN_KEY, REFERER};
+use crate::{BASE_URL, GUARD_COOKIE, IMAGE_HOST_KEY, LOGIN_KEY, REFERER, guard};
 
 /// Shown whenever the site guard or the login wall blocks a request.
 pub const LOGIN_REQUIRED: &str =
@@ -21,13 +21,21 @@ const CHAPTER_UNAVAILABLE: &str =
 	"Com-X: глава недоступна. Откройте Настройки источника → Войти через сайт и войдите в аккаунт";
 const CHAPTER_REMOVED: &str = "Com-X: глава удалена по требованию правообладателя";
 
-/// Cookies captured by the web login; the guard cookie is bound to the
-/// WebView's User-Agent and IP, so no User-Agent is set here: Aidoku then
-/// sends its WebView User-Agent together with these cookies.
-fn cookie_header() -> Option<String> {
-	let cookies = defaults_get_map(LOGIN_KEY)?;
+/// Cookies for site requests: those captured by the web login, with the
+/// guard cookie from a background WebView pass taking precedence.
+///
+/// The guard cookie is bound to the User-Agent (and IP) it was obtained with.
+/// For a WebView pass that User-Agent is returned to be sent explicitly; for
+/// the manual login none is set, so Aidoku sends its default WebView UA.
+fn cookie_header() -> (Option<String>, Option<String>) {
+	let mut cookies = defaults_get_map(LOGIN_KEY).unwrap_or_default();
+	let mut user_agent = None;
+	if let Some((guard_cookie, guard_ua)) = guard::stored() {
+		cookies.insert(GUARD_COOKIE.into(), guard_cookie);
+		user_agent = guard_ua;
+	}
 	if cookies.is_empty() {
-		return None;
+		return (None, user_agent);
 	}
 	let mut header = String::new();
 	for (name, value) in cookies.iter() {
@@ -38,16 +46,20 @@ fn cookie_header() -> Option<String> {
 		header.push('=');
 		header.push_str(value);
 	}
-	Some(header)
+	(Some(header), user_agent)
 }
 
-/// Adds site headers (Referer + stored cookies) to a request.
+/// Adds site headers (Referer, stored cookies, matching User-Agent) to a request.
 pub fn site_request(request: Request) -> Request {
-	let request = request.header("Referer", REFERER);
-	match cookie_header() {
-		Some(cookie) => request.header("Cookie", &cookie),
-		None => request,
+	let mut request = request.header("Referer", REFERER);
+	let (cookie, user_agent) = cookie_header();
+	if let Some(cookie) = cookie {
+		request = request.header("Cookie", &cookie);
 	}
+	if let Some(user_agent) = user_agent {
+		request = request.header("User-Agent", &user_agent);
+	}
+	request
 }
 
 /// Whether a response is the anti-bot challenge (`/_c?t=...`) instead of content.
@@ -61,33 +73,73 @@ fn is_guard(response: &Response) -> bool {
 		.unwrap_or(false)
 }
 
-/// Sends a site request and returns its HTML, turning guard pages into a login error.
-pub fn fetch_html(request: Request) -> Result<(Document, Option<String>)> {
+enum Fetched {
+	Page(Document, Option<String>),
+	Guard,
+}
+
+fn fetch_once(request: Request) -> Result<Fetched> {
 	let response = site_request(request).send()?;
 	let status = response.status_code();
 	let body = response.get_string()?;
 	// The guard shows up as a redirect to `/_c`, the challenge page itself
 	// (served with 404) or, without a browser-like client, a bare 3xx/4xx.
 	if is_guard(&response) || body.contains("/_c?t=") || body.contains("pow_nonce") {
-		bail!("{LOGIN_REQUIRED}");
+		return Ok(Fetched::Guard);
 	}
 	if (300..500).contains(&status) {
 		// a real DLE page: "публикаций не найдено, либо у Вас нет доступа"
 		if body.contains("dle-content") || body.contains("message-info") {
 			bail!("{NOT_FOUND}");
 		}
-		bail!("{LOGIN_REQUIRED}");
+		return Ok(Fetched::Guard);
 	}
 	if status >= 500 {
 		bail!("Com-X: сайт недоступен (HTTP {status}), попробуйте позже");
 	}
 	let final_url = response.get_url();
 	let html = Html::parse_with_url(body, final_url.as_deref().unwrap_or(REFERER))?;
-	Ok((html, final_url))
+	Ok(Fetched::Page(html, final_url))
+}
+
+/// Sends a site request and returns its HTML. On the guard page the check is
+/// passed once in a background WebView and the request is repeated once;
+/// if that doesn't help, the user is sent to the manual web login.
+pub fn fetch_html(
+	make_request: impl Fn() -> Result<Request>,
+) -> Result<(Document, Option<String>)> {
+	if let Fetched::Page(html, url) = fetch_once(make_request()?)? {
+		return Ok((html, url));
+	}
+	let (_, user_agent) = cookie_header();
+	println!(
+		"[comx] guard: request blocked, request UA {}",
+		guard::describe_user_agent(user_agent.as_deref())
+	);
+	if !guard::solve() {
+		bail!("{LOGIN_REQUIRED}");
+	}
+	let (_, user_agent) = cookie_header();
+	match fetch_once(make_request()?)? {
+		Fetched::Page(html, url) => {
+			println!(
+				"[comx] guard: retry passed, request UA {}",
+				guard::describe_user_agent(user_agent.as_deref())
+			);
+			Ok((html, url))
+		}
+		Fetched::Guard => {
+			println!(
+				"[comx] guard: retry still blocked with the WebView cookie, request UA {}",
+				guard::describe_user_agent(user_agent.as_deref())
+			);
+			bail!("{LOGIN_REQUIRED}")
+		}
+	}
 }
 
 pub fn get_html(url: &str) -> Result<Document> {
-	fetch_html(Request::get(url)?).map(|(html, _)| html)
+	fetch_html(|| Ok(Request::get(url)?)).map(|(html, _)| html)
 }
 
 /// POSTs a DLE sort form (the catalog keeps its order in the session otherwise).
@@ -95,10 +147,12 @@ pub fn post_sorted(url: &str, sort: &str, direction: &str, scope: &str) -> Resul
 	let body = format!(
 		"dlenewssortby={sort}&dledirection={direction}&set_new_sort=dle_sort_{scope}&set_direction_sort=dle_direction_{scope}"
 	);
-	let request = Request::post(url)?
-		.header("Content-Type", "application/x-www-form-urlencoded")
-		.body(body.as_bytes());
-	fetch_html(request).map(|(html, _)| html)
+	fetch_html(|| {
+		Ok(Request::post(url)?
+			.header("Content-Type", "application/x-www-form-urlencoded")
+			.body(body.as_bytes()))
+	})
+	.map(|(html, _)| html)
 }
 
 /// Strips the site origin from an absolute url, leaving `/123-slug.html`.
@@ -446,7 +500,8 @@ pub fn parse_chapters(html: &Document) -> Result<Vec<Chapter>> {
 }
 
 pub fn fetch_page_urls(chapter_key: &str) -> Result<Vec<String>> {
-	let (html, final_url) = fetch_html(Request::get(format!("{BASE_URL}{chapter_key}"))?)?;
+	let url = format!("{BASE_URL}{chapter_key}");
+	let (html, final_url) = fetch_html(|| Ok(Request::get(&url)?))?;
 	if final_url.is_some_and(|url| url.ends_with("/404.html")) {
 		bail!("{CHAPTER_UNAVAILABLE}");
 	}

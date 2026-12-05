@@ -1,5 +1,6 @@
 #![no_std]
 
+mod guard;
 mod helpers;
 mod models;
 
@@ -393,7 +394,12 @@ impl DeepLinkHandler for ComX {
 impl WebLoginHandler for ComX {
 	fn handle_web_login(&self, key: String, cookies: HashMap<String, String>) -> Result<bool> {
 		// Aidoku stores these cookies under the login key; helpers attach them to requests
-		Ok(key == LOGIN_KEY && cookies.contains_key(GUARD_COOKIE))
+		let passed = key == LOGIN_KEY && cookies.contains_key(GUARD_COOKIE);
+		if passed {
+			// the fresh cookie from the login must not be shadowed by an older WebView one
+			guard::clear();
+		}
+		Ok(passed)
 	}
 }
 

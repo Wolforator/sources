@@ -2,12 +2,12 @@
 	"info": {
 		"id": "ru.comx",
 		"name": "Com-X",
-		"version": 1,
+		"version": 2,
 		"url": "https://com-x.life",
 		"urls": ["https://com-x.life", "https://ru.com-x.life"],
 		"contentRating": 0,
 		"languages": ["ru"],
-		"minAppVersion": "0.8.3"
+		"minAppVersion": "0.9.0"
 	},
 	"listings": [
 		{
