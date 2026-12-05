@@ -10,7 +10,10 @@ use aidoku::{
 };
 
 use crate::models::{ChapterList, PageList};
-use crate::{BASE_URL, IMAGE_HOST_KEY, LOGIN_KEY, REFERER};
+use crate::{BASE_URL, GUARD_COOKIE, IMAGE_HOST_KEY, LOGIN_KEY, REFERER};
+
+/// Seconds a site request may wait for data before failing.
+pub const REQUEST_TIMEOUT: f64 = 8.0;
 
 /// Shown whenever the site guard or the login wall blocks a request.
 pub const LOGIN_REQUIRED: &str =
@@ -21,9 +24,11 @@ const CHAPTER_UNAVAILABLE: &str =
 	"Com-X: глава недоступна. Откройте Настройки источника → Войти через сайт и войдите в аккаунт";
 const CHAPTER_REMOVED: &str = "Com-X: глава удалена по требованию правообладателя";
 
-/// Cookies captured by the web login; the guard cookie is bound to the
-/// WebView's User-Agent and IP, so no User-Agent is set here: Aidoku then
-/// sends its WebView User-Agent together with these cookies.
+/// Cookies captured by the web login (Aidoku stores them under the login key).
+///
+/// The `__guard_trust` cookie is bound to the User-Agent it was obtained with;
+/// no User-Agent is set here, so Aidoku sends its WebView UA — the one the
+/// login window used.
 fn cookie_header() -> Option<String> {
 	let cookies = defaults_get_map(LOGIN_KEY)?;
 	if cookies.is_empty() {
@@ -41,13 +46,13 @@ fn cookie_header() -> Option<String> {
 	Some(header)
 }
 
-/// Adds site headers (Referer + stored cookies) to a request.
+/// Adds site headers (Referer, login cookies, timeout) to a request.
 pub fn site_request(request: Request) -> Request {
-	let request = request.header("Referer", REFERER);
-	match cookie_header() {
-		Some(cookie) => request.header("Cookie", &cookie),
-		None => request,
+	let mut request = request.header("Referer", REFERER).timeout(REQUEST_TIMEOUT);
+	if let Some(cookie) = cookie_header() {
+		request = request.header("Cookie", &cookie);
 	}
+	request
 }
 
 /// Whether a response is the anti-bot challenge (`/_c?t=...`) instead of content.
@@ -61,33 +66,80 @@ fn is_guard(response: &Response) -> bool {
 		.unwrap_or(false)
 }
 
-/// Sends a site request and returns its HTML, turning guard pages into a login error.
-pub fn fetch_html(request: Request) -> Result<(Document, Option<String>)> {
-	let response = site_request(request).send()?;
+enum Fetched {
+	Page(Document, Option<String>),
+	Guard,
+}
+
+fn fetch_once(request: Request) -> Result<Fetched> {
+	let request = site_request(request);
+	let url = request.url().cloned().unwrap_or_default();
+	println!("[comx] -> {url}");
+	let response = request.send().inspect_err(|e| {
+		println!("[comx] <- {url}: {e:?}");
+	})?;
 	let status = response.status_code();
+	println!("[comx] <- {url}: HTTP {status}");
 	let body = response.get_string()?;
-	// The guard shows up as a redirect to `/_c`, the challenge page itself
-	// (served with 404) or, without a browser-like client, a bare 3xx/4xx.
-	if is_guard(&response) || body.contains("/_c?t=") || body.contains("pow_nonce") {
-		bail!("{LOGIN_REQUIRED}");
+	// The guard redirects GET requests to `/_c?t=…`, which serves the check
+	// page (`pow_nonce`) with 404. Without a browser-like client it may also be
+	// a bare 3xx/4xx.
+	let markers = [
+		("final URL /_c", is_guard(&response)),
+		("pow_nonce", body.contains("pow_nonce")),
+		("/_c?t= link", body.contains("/_c?t=")),
+	];
+	let found: Vec<&str> = markers.iter().filter(|m| m.1).map(|m| m.0).collect();
+	if !found.is_empty() {
+		println!("[comx]    check page: {}", found.join(", "));
+		return Ok(Fetched::Guard);
 	}
 	if (300..500).contains(&status) {
 		// a real DLE page: "публикаций не найдено, либо у Вас нет доступа"
 		if body.contains("dle-content") || body.contains("message-info") {
+			println!("[comx]    site page with HTTP {status}: not found / no access");
 			bail!("{NOT_FOUND}");
 		}
-		bail!("{LOGIN_REQUIRED}");
+		let start: String = body.chars().take(120).collect();
+		println!(
+			"[comx]    unrecognized HTTP {status} ({} bytes, final URL {}): {start:?}",
+			body.len(),
+			response.get_url().unwrap_or_default()
+		);
+		return Ok(Fetched::Guard);
 	}
 	if status >= 500 {
 		bail!("Com-X: сайт недоступен (HTTP {status}), попробуйте позже");
 	}
 	let final_url = response.get_url();
 	let html = Html::parse_with_url(body, final_url.as_deref().unwrap_or(REFERER))?;
-	Ok((html, final_url))
+	Ok(Fetched::Page(html, final_url))
+}
+
+/// Sends a site request and returns its HTML; the check page becomes the
+/// "log in through the site" error.
+pub fn fetch_html(
+	make_request: impl Fn() -> Result<Request>,
+) -> Result<(Document, Option<String>)> {
+	match fetch_once(make_request()?)? {
+		Fetched::Page(html, url) => Ok((html, url)),
+		Fetched::Guard => {
+			let login = defaults_get_map(LOGIN_KEY).is_some_and(|c| c.contains_key(GUARD_COOKIE));
+			println!(
+				"[comx] guard: request blocked, {}",
+				if login {
+					"the login cookie has expired"
+				} else {
+					"no web login yet"
+				}
+			);
+			bail!("{LOGIN_REQUIRED}")
+		}
+	}
 }
 
 pub fn get_html(url: &str) -> Result<Document> {
-	fetch_html(Request::get(url)?).map(|(html, _)| html)
+	fetch_html(|| Ok(Request::get(url)?)).map(|(html, _)| html)
 }
 
 /// POSTs a DLE sort form (the catalog keeps its order in the session otherwise).
@@ -95,10 +147,12 @@ pub fn post_sorted(url: &str, sort: &str, direction: &str, scope: &str) -> Resul
 	let body = format!(
 		"dlenewssortby={sort}&dledirection={direction}&set_new_sort=dle_sort_{scope}&set_direction_sort=dle_direction_{scope}"
 	);
-	let request = Request::post(url)?
-		.header("Content-Type", "application/x-www-form-urlencoded")
-		.body(body.as_bytes());
-	fetch_html(request).map(|(html, _)| html)
+	fetch_html(|| {
+		Ok(Request::post(url)?
+			.header("Content-Type", "application/x-www-form-urlencoded")
+			.body(body.as_bytes()))
+	})
+	.map(|(html, _)| html)
 }
 
 /// Strips the site origin from an absolute url, leaving `/123-slug.html`.
@@ -124,8 +178,18 @@ pub fn local_title(title: &str) -> String {
 		.to_string()
 }
 
+/// Cookie in which the site tells the browser which image host to use (img / rus).
+const IMAGE_HOST_COOKIE: &str = "cx_imghost";
+
+/// Whether to use rus.com-x.life for images: forced in settings, or picked by
+/// the site itself (`cx_imghost` cookie captured by the web login).
 fn use_ru_images() -> bool {
-	defaults_get::<bool>(IMAGE_HOST_KEY).unwrap_or(false)
+	if defaults_get::<bool>(IMAGE_HOST_KEY).unwrap_or(false) {
+		return true;
+	}
+	defaults_get_map(LOGIN_KEY)
+		.and_then(|cookies| cookies.get(IMAGE_HOST_COOKIE).cloned())
+		.is_some_and(|host| host.trim() == "rus")
 }
 
 /// Uploads are mirrored on img.com-x.life (global) and rus.com-x.life (Russia,
@@ -301,7 +365,7 @@ pub fn parse_details(html: &Document, manga: &mut Manga) {
 }
 
 /// Text that follows `window.<name> = ` in an inline script.
-fn script_json(html: &Document, marker: &str) -> Option<String> {
+pub fn script_json(html: &Document, marker: &str) -> Option<String> {
 	html.select("script")?
 		.filter_map(|script| script.data().or_else(|| script.html()))
 		.find_map(|data| {
@@ -446,7 +510,8 @@ pub fn parse_chapters(html: &Document) -> Result<Vec<Chapter>> {
 }
 
 pub fn fetch_page_urls(chapter_key: &str) -> Result<Vec<String>> {
-	let (html, final_url) = fetch_html(Request::get(format!("{BASE_URL}{chapter_key}"))?)?;
+	let url = format!("{BASE_URL}{chapter_key}");
+	let (html, final_url) = fetch_html(|| Ok(Request::get(&url)?))?;
 	if final_url.is_some_and(|url| url.ends_with("/404.html")) {
 		bail!("{CHAPTER_UNAVAILABLE}");
 	}
@@ -500,6 +565,7 @@ fn strip_cdata(text: &str) -> &str {
 pub fn rss_manga() -> Result<Vec<Manga>> {
 	let xml = Request::get(format!("{BASE_URL}/rss.xml"))?
 		.header("Referer", REFERER)
+		.timeout(REQUEST_TIMEOUT)
 		.string()?;
 	let mut entries: Vec<Manga> = Vec::new();
 	for item in xml.split("<item>").skip(1) {

@@ -5,9 +5,9 @@ mod models;
 
 use aidoku::{
 	Chapter, DeepLinkHandler, DeepLinkResult, DynamicFilters, Filter, FilterValue, HashMap, Home,
-	HomeComponent, HomeComponentValue, HomeLayout, ImageRequestProvider, Link, Listing,
-	ListingProvider, Manga, MangaPageResult, MultiSelectFilter, Page, PageContent, PageContext,
-	RangeFilter, Result, SortFilter, SortFilterDefault, Source, WebLoginHandler,
+	HomeComponent, HomeComponentValue, HomeLayout, HomePartialResult, ImageRequestProvider, Link,
+	Listing, ListingProvider, Manga, MangaPageResult, MultiSelectFilter, Page, PageContent,
+	PageContext, RangeFilter, Result, SortFilter, SortFilterDefault, Source, WebLoginHandler,
 	alloc::{String, Vec, borrow::Cow, string::ToString, vec},
 	helpers::uri::encode_uri_component,
 	imports::{
@@ -19,7 +19,7 @@ use aidoku::{
 
 use crate::helpers::{
 	fetch_page_urls, get_html, parse_chapters, parse_details, parse_manga_list, post_sorted,
-	rss_manga, script_data, site_request, to_key,
+	rss_manga, script_json, site_request, to_key,
 };
 use crate::models::{XFilter, XFilterGroup};
 
@@ -40,7 +40,12 @@ const SORT_IDS: [&str; 6] = [
 ];
 const MIN_YEAR: i32 = 1980;
 
-struct ComX;
+struct ComX {
+	/// `window.__XFILTER__` from the last catalog page, for the filter lists.
+	xfilter: core::cell::RefCell<Option<String>>,
+	/// Whether the first image request was already logged.
+	logged_image: core::cell::Cell<bool>,
+}
 
 impl ComX {
 	/// Main catalog (`/comix-read/`) in the given DLE sort order.
@@ -50,7 +55,38 @@ impl ComX {
 		} else {
 			format!("{BASE_URL}/comix-read/")
 		};
-		parse_manga_list(&post_sorted(&url, sort, "desc", "cat_1")?)
+		let html = post_sorted(&url, sort, "desc", "cat_1")?;
+		self.remember_xfilter(&html);
+		parse_manga_list(&html)
+	}
+
+	/// Keeps the filter lists of a catalog page, so that loading the filters
+	/// after Home doesn't need another request.
+	fn remember_xfilter(&self, html: &aidoku::imports::html::Document) {
+		if let Some(json) = script_json(html, "window.__XFILTER__") {
+			*self.xfilter.borrow_mut() = Some(json);
+		}
+	}
+
+	/// Filter lists: from the last catalog page, otherwise from a catalog POST
+	/// (the same request Home makes).
+	fn xfilter(&self) -> Option<XFilter> {
+		let cached = self.xfilter.borrow().clone();
+		let json = match cached {
+			Some(json) => {
+				println!("[comx] filters: using lists from the last catalog page");
+				json
+			}
+			None => {
+				println!("[comx] filters: no catalog page yet, loading one");
+				let url = format!("{BASE_URL}/comix-read/");
+				let html = post_sorted(&url, "rating", "desc", "cat_1").ok()?;
+				let json = script_json(&html, "window.__XFILTER__")?;
+				*self.xfilter.borrow_mut() = Some(json.clone());
+				json
+			}
+		};
+		serde_json::from_str(&json).ok()
 	}
 
 	/// "Новое" with the RSS feed as a fallback when the site check has not been passed.
@@ -92,7 +128,10 @@ fn current_year() -> i32 {
 impl Source for ComX {
 	fn new() -> Self {
 		set_rate_limit(3, 1, TimeUnit::Seconds);
-		Self
+		Self {
+			xfilter: core::cell::RefCell::new(None),
+			logged_image: core::cell::Cell::new(false),
+		}
 	}
 
 	fn get_search_manga_list(
@@ -215,27 +254,54 @@ impl ListingProvider for ComX {
 
 impl Home for ComX {
 	fn get_home(&self) -> Result<HomeLayout> {
-		let popular = match self.catalog("rating", 1) {
-			Ok(result) => result.entries,
-			Err(_) => {
-				// site check not passed: show the open RSS feed with a hint
-				let mut rss = Self::scroller("Новое", "new", rss_manga()?);
-				rss.subtitle = Some("Весь каталог: Настройки источника → Войти через сайт".into());
-				return Ok(HomeLayout {
-					components: vec![rss],
-				});
+		// Sections load one after another; each is shown as soon as it is ready
+		// and a failing section doesn't take the others down. Every request has
+		// a timeout, so each section ends with data or an error.
+		let mut components = Vec::new();
+		let mut failed = false;
+		for (title, id) in [
+			("Популярное", "popular"),
+			("Обновления", "updated"),
+			("Новое", "new"),
+		] {
+			println!("[comx] home: section {id} start");
+			let result = match id {
+				"popular" => self.catalog("rating", 1),
+				"updated" => self.catalog("editdate", 1),
+				_ => self.newest(1),
+			};
+			match result {
+				Ok(result) if !result.entries.is_empty() => {
+					println!(
+						"[comx] home: section {id} done, {} entries",
+						result.entries.len()
+					);
+					let component = Self::scroller(title, id, result.entries);
+					send_partial_result(&HomePartialResult::Component(component.clone()));
+					components.push(component);
+				}
+				Ok(_) => {
+					println!("[comx] home: section {id} done, empty");
+				}
+				Err(error) => {
+					println!("[comx] home: section {id} failed: {error:?}");
+					failed = true;
+				}
 			}
-		};
-		let updated = self.catalog("editdate", 1)?.entries;
-		let newest = self.newest(1)?.entries;
+		}
 
-		Ok(HomeLayout {
-			components: vec![
-				Self::scroller("Популярное", "popular", popular),
-				Self::scroller("Обновления", "updated", updated),
-				Self::scroller("Новое", "new", newest),
-			],
-		})
+		if components.is_empty() {
+			// nothing from the site: show the open RSS feed with a hint
+			println!("[comx] home: no sections, falling back to RSS");
+			let mut rss = Self::scroller("Новое", "new", rss_manga()?);
+			rss.subtitle = Some("Весь каталог: Настройки источника → Войти через сайт".into());
+			components.push(rss);
+		} else if failed && let Some(last) = components.last_mut() {
+			last.subtitle =
+				Some("Не все разделы загрузились: Настройки источника → Войти через сайт".into());
+		}
+		println!("[comx] home: done, {} sections", components.len());
+		Ok(HomeLayout { components })
 	}
 }
 
@@ -284,10 +350,7 @@ impl DynamicFilters for ComX {
 		];
 
 		// genre/type lists live in the catalog page, which needs the site check
-		if let Some(data) = get_html(&format!("{BASE_URL}/comix-read/"))
-			.ok()
-			.and_then(|html| script_data::<XFilter>(&html, "window.__XFILTER__"))
-		{
+		if let Some(data) = self.xfilter() {
 			let items = data.filter_items;
 			if let Some(g) = items.g {
 				filters.push(multi_select("g", "Жанры", g, true));
@@ -325,7 +388,12 @@ impl DynamicFilters for ComX {
 impl ImageRequestProvider for ComX {
 	fn get_image_request(&self, url: String, _context: Option<PageContext>) -> Result<Request> {
 		// image hosts don't need cookies; the User-Agent is left to Aidoku (WebView UA)
-		Ok(Request::get(url)?.header("Referer", REFERER))
+		if !self.logged_image.replace(true) {
+			println!("[comx] image: first request {url} with Referer {REFERER}, UA from Aidoku");
+		}
+		Ok(Request::get(url)?
+			.header("Referer", REFERER)
+			.timeout(helpers::REQUEST_TIMEOUT))
 	}
 }
 
@@ -393,7 +461,8 @@ impl DeepLinkHandler for ComX {
 impl WebLoginHandler for ComX {
 	fn handle_web_login(&self, key: String, cookies: HashMap<String, String>) -> Result<bool> {
 		// Aidoku stores these cookies under the login key; helpers attach them to requests
-		Ok(key == LOGIN_KEY && cookies.contains_key(GUARD_COOKIE))
+		let passed = key == LOGIN_KEY && cookies.contains_key(GUARD_COOKIE);
+		Ok(passed)
 	}
 }
 
@@ -568,5 +637,34 @@ mod tests {
 				"https://img.com-x.life/comix/8429/397055/1796090617_1.jpg",
 			]
 		);
+	}
+
+	#[aidoku_test]
+	fn manga_and_chapters_serialize() {
+		let html = aidoku::imports::html::Html::parse_with_url(TITLE, BASE_URL).unwrap();
+		let mut manga = Manga {
+			key: "/8429-batman-89-betmen-89.html".into(),
+			..Default::default()
+		};
+		crate::helpers::parse_details(&html, &mut manga);
+		manga.chapters = Some(crate::helpers::parse_chapters(&html).unwrap());
+
+		let bytes = aidoku::postcard::to_allocvec(&manga).unwrap();
+		let decoded: Manga = aidoku::postcard::from_bytes(&bytes).unwrap();
+		assert_eq!(decoded, manga);
+		for chapter in decoded.chapters.unwrap() {
+			// Swift decodes dates as Int64 seconds and numbers as Float
+			assert!(chapter.date_uploaded.is_some_and(|d| d > 0));
+			assert!(
+				chapter
+					.chapter_number
+					.is_none_or(|n| n.is_finite() && n >= 0.0)
+			);
+			assert!(
+				chapter
+					.volume_number
+					.is_none_or(|n| n.is_finite() && n >= 0.0)
+			);
+		}
 	}
 }
