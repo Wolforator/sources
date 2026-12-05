@@ -44,6 +44,8 @@ const MIN_YEAR: i32 = 1980;
 struct ComX {
 	/// Background WebView for the site's browser check, reused between calls.
 	guard: guard::Guard,
+	/// Whether the first image request was already logged.
+	logged_image: core::cell::Cell<bool>,
 }
 
 impl ComX {
@@ -98,6 +100,7 @@ impl Source for ComX {
 		set_rate_limit(3, 1, TimeUnit::Seconds);
 		Self {
 			guard: guard::Guard::default(),
+			logged_image: core::cell::Cell::new(false),
 		}
 	}
 
@@ -359,7 +362,12 @@ impl DynamicFilters for ComX {
 impl ImageRequestProvider for ComX {
 	fn get_image_request(&self, url: String, _context: Option<PageContext>) -> Result<Request> {
 		// image hosts don't need cookies; the User-Agent is left to Aidoku (WebView UA)
-		Ok(Request::get(url)?.header("Referer", REFERER))
+		if !self.logged_image.replace(true) {
+			println!("[comx] image: first request {url} with Referer {REFERER}, UA from Aidoku");
+		}
+		Ok(Request::get(url)?
+			.header("Referer", REFERER)
+			.timeout(helpers::REQUEST_TIMEOUT))
 	}
 }
 
@@ -607,5 +615,52 @@ mod tests {
 				"https://img.com-x.life/comix/8429/397055/1796090617_1.jpg",
 			]
 		);
+	}
+
+	/// What Aidoku 0.9.1 does when it decodes a `DefaultValue::Int`:
+	/// `Int32(UInt32)` on the zigzag value, which traps above `Int32.max`.
+	fn swift_int32_decodable(value: i32) -> bool {
+		let zigzag = ((value << 1) ^ (value >> 31)) as u32;
+		zigzag <= i32::MAX as u32
+	}
+
+	#[aidoku_test]
+	fn timestamps_are_not_stored_as_int() {
+		// the crash: a current unix time does not survive Aidoku's Int32 decoding
+		assert!(!swift_int32_decodable(1_796_458_305));
+		assert!(swift_int32_decodable(1_000_000));
+		assert!(matches!(
+			crate::guard::timestamp_value(1_796_458_305),
+			aidoku::imports::defaults::DefaultValue::String(ref s) if s == "1796458305"
+		));
+	}
+
+	#[aidoku_test]
+	fn manga_and_chapters_serialize() {
+		let html = aidoku::imports::html::Html::parse_with_url(TITLE, BASE_URL).unwrap();
+		let mut manga = Manga {
+			key: "/8429-batman-89-betmen-89.html".into(),
+			..Default::default()
+		};
+		crate::helpers::parse_details(&html, &mut manga);
+		manga.chapters = Some(crate::helpers::parse_chapters(&html).unwrap());
+
+		let bytes = aidoku::postcard::to_allocvec(&manga).unwrap();
+		let decoded: Manga = aidoku::postcard::from_bytes(&bytes).unwrap();
+		assert_eq!(decoded, manga);
+		for chapter in decoded.chapters.unwrap() {
+			// Swift decodes dates as Int64 seconds and numbers as Float
+			assert!(chapter.date_uploaded.is_some_and(|d| d > 0));
+			assert!(
+				chapter
+					.chapter_number
+					.is_none_or(|n| n.is_finite() && n >= 0.0)
+			);
+			assert!(
+				chapter
+					.volume_number
+					.is_none_or(|n| n.is_finite() && n >= 0.0)
+			);
+		}
 	}
 }

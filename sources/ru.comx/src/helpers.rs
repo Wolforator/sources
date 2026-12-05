@@ -195,8 +195,16 @@ pub fn local_title(title: &str) -> String {
 		.to_string()
 }
 
+/// Whether to use rus.com-x.life for images: forced in settings, or picked by
+/// the site itself (`cx_imghost` cookie from the web login or a WebView pass).
 fn use_ru_images() -> bool {
-	defaults_get::<bool>(IMAGE_HOST_KEY).unwrap_or(false)
+	if defaults_get::<bool>(IMAGE_HOST_KEY).unwrap_or(false) {
+		return true;
+	}
+	defaults_get_map(LOGIN_KEY)
+		.and_then(|cookies| cookies.get(guard::IMAGE_HOST_COOKIE).cloned())
+		.or_else(guard::stored_image_host)
+		.is_some_and(|host| host.trim() == "rus")
 }
 
 /// Uploads are mirrored on img.com-x.life (global) and rus.com-x.life (Russia,

@@ -34,6 +34,15 @@ const UA_KEY: &str = "guard.userAgent";
 const FAILED_AT_KEY: &str = "guard.failedAt";
 /// Unix time of the last successful pass.
 const SOLVED_AT_KEY: &str = "guard.solvedAt";
+/// Image host the site picked for this client (`cx_imghost` cookie: img / rus).
+const IMAGE_HOST_KEY: &str = "guard.imageHost";
+/// Cookie in which the site tells the browser which image host to use.
+pub const IMAGE_HOST_COOKIE: &str = "cx_imghost";
+
+/// The image host the site picked during the last WebView pass.
+pub fn stored_image_host() -> Option<String> {
+	defaults_get::<String>(IMAGE_HOST_KEY).filter(|h| !h.is_empty())
+}
 
 /// Seconds to wait for the cookie after starting the load
 /// (it took 5 s on an iPhone).
@@ -53,17 +62,33 @@ pub fn stored() -> Option<(String, Option<String>)> {
 
 /// Forgets the WebView cookie, e.g. after a manual web login replaced it.
 pub fn clear() {
-	for key in [COOKIE_KEY, UA_KEY, FAILED_AT_KEY, SOLVED_AT_KEY] {
+	for key in [
+		COOKIE_KEY,
+		UA_KEY,
+		FAILED_AT_KEY,
+		SOLVED_AT_KEY,
+		IMAGE_HOST_KEY,
+	] {
 		defaults_set(key, DefaultValue::Null);
 	}
 }
 
 fn seconds_since(key: &str) -> Option<i64> {
-	defaults_get::<i32>(key).map(|at| current_date() - i64::from(at))
+	let at = defaults_get::<String>(key)?.parse::<i64>().ok()?;
+	Some(current_date() - at)
+}
+
+/// A unix time as a defaults value.
+///
+/// Stored as a string: Aidoku 0.9.1 decodes `DefaultValue::Int` as a
+/// zigzag `Int32` with an overflowing conversion, so any int of magnitude
+/// 2^30 or more (every current timestamp) crashes the app.
+pub fn timestamp_value(unix_time: i64) -> DefaultValue {
+	DefaultValue::String(unix_time.to_string())
 }
 
 fn mark(key: &str) {
-	defaults_set(key, DefaultValue::Int(current_date() as i32));
+	defaults_set(key, timestamp_value(current_date()));
 }
 
 /// Describes the User-Agent a request goes out with, for the log.
@@ -143,6 +168,13 @@ impl Guard {
 			}
 		}
 
+		let image_host = webview.get_cookies().ok().and_then(|cookies| {
+			cookies
+				.into_iter()
+				.find(|c| c.name == IMAGE_HOST_COOKIE)
+				.map(|c| c.value)
+		});
+
 		// stop the site's scripts in the background (non-blocking)
 		let _ = webview.load_html("<html></html>", None);
 
@@ -160,6 +192,13 @@ impl Guard {
 		match user_agent {
 			Some(ua) => defaults_set(UA_KEY, DefaultValue::String(ua)),
 			None => defaults_set(UA_KEY, DefaultValue::Null),
+		}
+		println!(
+			"[comx] guard: site image host {IMAGE_HOST_COOKIE} = {}",
+			image_host.as_deref().unwrap_or("<none>")
+		);
+		if let Some(host) = image_host {
+			defaults_set(IMAGE_HOST_KEY, DefaultValue::String(host));
 		}
 		defaults_set(FAILED_AT_KEY, DefaultValue::Null);
 		mark(SOLVED_AT_KEY);
