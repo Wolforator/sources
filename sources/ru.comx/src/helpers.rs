@@ -9,8 +9,12 @@ use aidoku::{
 	prelude::*,
 };
 
+use crate::guard::{self, Guard};
 use crate::models::{ChapterList, PageList};
-use crate::{BASE_URL, GUARD_COOKIE, IMAGE_HOST_KEY, LOGIN_KEY, REFERER, guard};
+use crate::{BASE_URL, GUARD_COOKIE, IMAGE_HOST_KEY, LOGIN_KEY, REFERER};
+
+/// Seconds a site request may wait for data before failing.
+pub const REQUEST_TIMEOUT: f64 = 8.0;
 
 /// Shown whenever the site guard or the login wall blocks a request.
 pub const LOGIN_REQUIRED: &str =
@@ -51,7 +55,7 @@ fn cookie_header() -> (Option<String>, Option<String>) {
 
 /// Adds site headers (Referer, stored cookies, matching User-Agent) to a request.
 pub fn site_request(request: Request) -> Request {
-	let mut request = request.header("Referer", REFERER);
+	let mut request = request.header("Referer", REFERER).timeout(REQUEST_TIMEOUT);
 	let (cookie, user_agent) = cookie_header();
 	if let Some(cookie) = cookie {
 		request = request.header("Cookie", &cookie);
@@ -79,8 +83,14 @@ enum Fetched {
 }
 
 fn fetch_once(request: Request) -> Result<Fetched> {
-	let response = site_request(request).send()?;
+	let request = site_request(request);
+	let url = request.url().cloned().unwrap_or_default();
+	println!("[comx] -> {url}");
+	let response = request.send().inspect_err(|e| {
+		println!("[comx] <- {url}: {e:?}");
+	})?;
 	let status = response.status_code();
+	println!("[comx] <- {url}: HTTP {status}");
 	let body = response.get_string()?;
 	// The guard shows up as a redirect to `/_c`, the challenge page itself
 	// (served with 404) or, without a browser-like client, a bare 3xx/4xx.
@@ -106,6 +116,7 @@ fn fetch_once(request: Request) -> Result<Fetched> {
 /// passed once in a background WebView and the request is repeated once;
 /// if that doesn't help, the user is sent to the manual web login.
 pub fn fetch_html(
+	guard: &Guard,
 	make_request: impl Fn() -> Result<Request>,
 ) -> Result<(Document, Option<String>)> {
 	if let Fetched::Page(html, url) = fetch_once(make_request()?)? {
@@ -116,7 +127,7 @@ pub fn fetch_html(
 		"[comx] guard: request blocked, request UA {}",
 		guard::describe_user_agent(user_agent.as_deref())
 	);
-	if !guard::solve() {
+	if !guard.solve() {
 		bail!("{LOGIN_REQUIRED}");
 	}
 	let (_, user_agent) = cookie_header();
@@ -138,16 +149,22 @@ pub fn fetch_html(
 	}
 }
 
-pub fn get_html(url: &str) -> Result<Document> {
-	fetch_html(|| Ok(Request::get(url)?)).map(|(html, _)| html)
+pub fn get_html(guard: &Guard, url: &str) -> Result<Document> {
+	fetch_html(guard, || Ok(Request::get(url)?)).map(|(html, _)| html)
 }
 
 /// POSTs a DLE sort form (the catalog keeps its order in the session otherwise).
-pub fn post_sorted(url: &str, sort: &str, direction: &str, scope: &str) -> Result<Document> {
+pub fn post_sorted(
+	guard: &Guard,
+	url: &str,
+	sort: &str,
+	direction: &str,
+	scope: &str,
+) -> Result<Document> {
 	let body = format!(
 		"dlenewssortby={sort}&dledirection={direction}&set_new_sort=dle_sort_{scope}&set_direction_sort=dle_direction_{scope}"
 	);
-	fetch_html(|| {
+	fetch_html(guard, || {
 		Ok(Request::post(url)?
 			.header("Content-Type", "application/x-www-form-urlencoded")
 			.body(body.as_bytes()))
@@ -499,9 +516,9 @@ pub fn parse_chapters(html: &Document) -> Result<Vec<Chapter>> {
 		.collect())
 }
 
-pub fn fetch_page_urls(chapter_key: &str) -> Result<Vec<String>> {
+pub fn fetch_page_urls(guard: &Guard, chapter_key: &str) -> Result<Vec<String>> {
 	let url = format!("{BASE_URL}{chapter_key}");
-	let (html, final_url) = fetch_html(|| Ok(Request::get(&url)?))?;
+	let (html, final_url) = fetch_html(guard, || Ok(Request::get(&url)?))?;
 	if final_url.is_some_and(|url| url.ends_with("/404.html")) {
 		bail!("{CHAPTER_UNAVAILABLE}");
 	}
@@ -555,6 +572,7 @@ fn strip_cdata(text: &str) -> &str {
 pub fn rss_manga() -> Result<Vec<Manga>> {
 	let xml = Request::get(format!("{BASE_URL}/rss.xml"))?
 		.header("Referer", REFERER)
+		.timeout(REQUEST_TIMEOUT)
 		.string()?;
 	let mut entries: Vec<Manga> = Vec::new();
 	for item in xml.split("<item>").skip(1) {

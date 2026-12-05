@@ -6,9 +6,9 @@ mod models;
 
 use aidoku::{
 	Chapter, DeepLinkHandler, DeepLinkResult, DynamicFilters, Filter, FilterValue, HashMap, Home,
-	HomeComponent, HomeComponentValue, HomeLayout, ImageRequestProvider, Link, Listing,
-	ListingProvider, Manga, MangaPageResult, MultiSelectFilter, Page, PageContent, PageContext,
-	RangeFilter, Result, SortFilter, SortFilterDefault, Source, WebLoginHandler,
+	HomeComponent, HomeComponentValue, HomeLayout, HomePartialResult, ImageRequestProvider, Link,
+	Listing, ListingProvider, Manga, MangaPageResult, MultiSelectFilter, Page, PageContent,
+	PageContext, RangeFilter, Result, SortFilter, SortFilterDefault, Source, WebLoginHandler,
 	alloc::{String, Vec, borrow::Cow, string::ToString, vec},
 	helpers::uri::encode_uri_component,
 	imports::{
@@ -41,7 +41,10 @@ const SORT_IDS: [&str; 6] = [
 ];
 const MIN_YEAR: i32 = 1980;
 
-struct ComX;
+struct ComX {
+	/// Background WebView for the site's browser check, reused between calls.
+	guard: guard::Guard,
+}
 
 impl ComX {
 	/// Main catalog (`/comix-read/`) in the given DLE sort order.
@@ -51,7 +54,7 @@ impl ComX {
 		} else {
 			format!("{BASE_URL}/comix-read/")
 		};
-		parse_manga_list(&post_sorted(&url, sort, "desc", "cat_1")?)
+		parse_manga_list(&post_sorted(&self.guard, &url, sort, "desc", "cat_1")?)
 	}
 
 	/// "Новое" with the RSS feed as a fallback when the site check has not been passed.
@@ -93,7 +96,9 @@ fn current_year() -> i32 {
 impl Source for ComX {
 	fn new() -> Self {
 		set_rate_limit(3, 1, TimeUnit::Seconds);
-		Self
+		Self {
+			guard: guard::Guard::default(),
+		}
 	}
 
 	fn get_search_manga_list(
@@ -107,7 +112,7 @@ impl Source for ComX {
 				"{BASE_URL}/search/{}/page/{page}/",
 				encode_uri_component(query.trim())
 			);
-			return parse_manga_list(&get_html(&url)?);
+			return parse_manga_list(&get_html(&self.guard, &url)?);
 		}
 
 		let mut sort = "rating";
@@ -157,7 +162,7 @@ impl Source for ComX {
 			} else {
 				format!("{BASE_URL}/comix-read/")
 			};
-			return parse_manga_list(&post_sorted(&url, sort, direction, "cat_1")?);
+			return parse_manga_list(&post_sorted(&self.guard, &url, sort, direction, "cat_1")?);
 		}
 
 		// without the year segments the filter page redirects back to the catalog
@@ -167,7 +172,7 @@ impl Source for ComX {
 		if page > 1 {
 			url.push_str(&format!("page/{page}/"));
 		}
-		parse_manga_list(&post_sorted(&url, sort, direction, "xfilter")?)
+		parse_manga_list(&post_sorted(&self.guard, &url, sort, direction, "xfilter")?)
 	}
 
 	fn get_manga_update(
@@ -176,7 +181,7 @@ impl Source for ComX {
 		needs_details: bool,
 		needs_chapters: bool,
 	) -> Result<Manga> {
-		let html = get_html(&format!("{BASE_URL}{}", manga.key))?;
+		let html = get_html(&self.guard, &format!("{BASE_URL}{}", manga.key))?;
 
 		if needs_details {
 			parse_details(&html, &mut manga);
@@ -193,7 +198,7 @@ impl Source for ComX {
 	}
 
 	fn get_page_list(&self, _manga: Manga, chapter: Chapter) -> Result<Vec<Page>> {
-		Ok(fetch_page_urls(&chapter.key)?
+		Ok(fetch_page_urls(&self.guard, &chapter.key)?
 			.into_iter()
 			.map(|url| Page {
 				content: PageContent::url(url),
@@ -216,27 +221,55 @@ impl ListingProvider for ComX {
 
 impl Home for ComX {
 	fn get_home(&self) -> Result<HomeLayout> {
-		let popular = match self.catalog("rating", 1) {
-			Ok(result) => result.entries,
-			Err(_) => {
-				// site check not passed: show the open RSS feed with a hint
-				let mut rss = Self::scroller("Новое", "new", rss_manga()?);
-				rss.subtitle = Some("Весь каталог: Настройки источника → Войти через сайт".into());
-				return Ok(HomeLayout {
-					components: vec![rss],
-				});
+		// Sections load one after another; each is shown as soon as it is ready
+		// and a failing section doesn't take the others down. Every request has
+		// a timeout and the browser check is attempted at most once (later
+		// sections hit the cooldown), so each section ends with data or an error.
+		let mut components = Vec::new();
+		let mut failed = false;
+		for (title, id) in [
+			("Популярное", "popular"),
+			("Обновления", "updated"),
+			("Новое", "new"),
+		] {
+			println!("[comx] home: section {id} start");
+			let result = match id {
+				"popular" => self.catalog("rating", 1),
+				"updated" => self.catalog("editdate", 1),
+				_ => self.newest(1),
+			};
+			match result {
+				Ok(result) if !result.entries.is_empty() => {
+					println!(
+						"[comx] home: section {id} done, {} entries",
+						result.entries.len()
+					);
+					let component = Self::scroller(title, id, result.entries);
+					send_partial_result(&HomePartialResult::Component(component.clone()));
+					components.push(component);
+				}
+				Ok(_) => {
+					println!("[comx] home: section {id} done, empty");
+				}
+				Err(error) => {
+					println!("[comx] home: section {id} failed: {error:?}");
+					failed = true;
+				}
 			}
-		};
-		let updated = self.catalog("editdate", 1)?.entries;
-		let newest = self.newest(1)?.entries;
+		}
 
-		Ok(HomeLayout {
-			components: vec![
-				Self::scroller("Популярное", "popular", popular),
-				Self::scroller("Обновления", "updated", updated),
-				Self::scroller("Новое", "new", newest),
-			],
-		})
+		if components.is_empty() {
+			// nothing from the site: show the open RSS feed with a hint
+			println!("[comx] home: no sections, falling back to RSS");
+			let mut rss = Self::scroller("Новое", "new", rss_manga()?);
+			rss.subtitle = Some("Весь каталог: Настройки источника → Войти через сайт".into());
+			components.push(rss);
+		} else if failed && let Some(last) = components.last_mut() {
+			last.subtitle =
+				Some("Не все разделы загрузились: Настройки источника → Войти через сайт".into());
+		}
+		println!("[comx] home: done, {} sections", components.len());
+		Ok(HomeLayout { components })
 	}
 }
 
@@ -285,7 +318,7 @@ impl DynamicFilters for ComX {
 		];
 
 		// genre/type lists live in the catalog page, which needs the site check
-		if let Some(data) = get_html(&format!("{BASE_URL}/comix-read/"))
+		if let Some(data) = get_html(&self.guard, &format!("{BASE_URL}/comix-read/"))
 			.ok()
 			.and_then(|html| script_data::<XFilter>(&html, "window.__XFILTER__"))
 		{
